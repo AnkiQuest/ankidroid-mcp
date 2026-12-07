@@ -8,7 +8,7 @@
     # The dev shells, formatter and pinned toolchains of every AnkiQuest
     # repository.
     ankiquest-dev = {
-      url = "github:AnkiQuest/Dev";
+      url = "github:AnkiQuest/Infra";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -22,7 +22,7 @@
   in {
     inherit (ankiquest-dev) formatter;
 
-    # AnkiQuest/Dev's android shell: JBR 21 and the Android SDK with the
+    # AnkiQuest/Infra's android shell: JBR 21 and the Android SDK with the
     # platforms and build tools of every AnkiQuest Android repository.
     # nix develop -c ./gradlew assembleDebug
     devShells = forAllSystems (system: {

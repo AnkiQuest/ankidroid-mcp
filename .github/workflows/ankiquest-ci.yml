@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # The flake check and a build in the Nix dev shell on every pull request and on
 # master. Gradle build, lint and tests are upstream's ci.yml.
-# The jobs are AnkiQuest/Dev's shared android-ci workflow.
+# The jobs are AnkiQuest/Infra's shared android-ci workflow.
 name: ankiquest CI
 
 on:
@@ -33,7 +33,7 @@ jobs:
       code: ${{ steps.changed.outputs.code }}
     steps:
       - id: changed
-        uses: AnkiQuest/Dev/.github/actions/code-changed@master
+        uses: AnkiQuest/Infra/.github/actions/code-changed@master
         with:
           docs: |
             *.md
@@ -47,6 +47,6 @@ jobs:
   ci:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    uses: AnkiQuest/Dev/.github/workflows/android-ci.yml@master
+    uses: AnkiQuest/Infra/.github/workflows/android-ci.yml@master
     with:
       jobs: nix

@@ -3,6 +3,10 @@
 AnkiQuest's fork of [ankimcp/ankidroid-mcp](https://github.com/ankimcp/ankidroid-mcp);
 everything below is upstream's README.
 
+[![CI](https://github.com/AnkiQuest/ankidroid-mcp/actions/workflows/ankiquest-ci.yml/badge.svg?branch=master)](https://github.com/AnkiQuest/ankidroid-mcp/actions/workflows/ankiquest-ci.yml?query=branch%3Amaster)
+[![Nightly](https://github.com/AnkiQuest/ankidroid-mcp/actions/workflows/nightly.yml/badge.svg?branch=master)](https://github.com/AnkiQuest/ankidroid-mcp/actions/workflows/nightly.yml?query=branch%3Amaster)
+[![Nightly downloads](https://img.shields.io/github/downloads/AnkiQuest/ankidroid-mcp/nightly/total?label=nightly%20downloads)](https://github.com/AnkiQuest/ankidroid-mcp/releases/tag/nightly)
+
 > [!IMPORTANT]
 > 📱 **TESTERS WANTED: AnkiMCP for AnkiDroid**
 >

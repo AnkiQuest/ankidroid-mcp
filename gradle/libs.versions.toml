@@ -22,7 +22,7 @@ googleServices = "4.6.0"
 # Local Wi-Fi MCP server (docs/DECISIONS.md D53). Last release; see the decision for why.
 nanohttpd = "2.3.1"
 # Play Billing Library (docs/DECISIONS.md D62): 9.1.0, released 2026-06-18, the newest on Google Maven.
-billing = "9.1.0"
+billing = "9.2.1"
 junit = "4.13.2"
 
 [libraries]

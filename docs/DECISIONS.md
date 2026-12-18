@@ -25,7 +25,7 @@ the server contract given by the coordinator.
 
 ## Build and stack
 
-- **D2. AGP 8.13.2 + Gradle 8.14.3 + Kotlin 2.2.21**, not AGP 9.x. AGP 9 turns on built-in
+- **D2. AGP 8.13.2 + Gradle 8.14.9 + Kotlin 2.2.21**, not AGP 9.x. AGP 9 turns on built-in
   Kotlin and the new DSL by default; that migration is a separate task. AGP 8.13.2 is the
   newest 8.x and supports API 36. JDK 17 bytecode; builds with JDK 21.
 - **D3. androidx pins** are the newest releases whose AAR metadata allows compileSdk 36 with
@@ -35,7 +35,8 @@ the server contract given by the coordinator.
   1.12 (BOM 2026.08+) require compileSdk 37 and AGP 9.1. `lifecycle-process` was declared for
   the auto-connect's `ProcessLifecycleOwner` (D20) and removed with it (D50). Firebase and
   WorkManager pins: D33.
-- **D4. OkHttp 4.12.0** as the brief asked (5.x exists). MockWebServer 4.12.0 for tests.
+- **D4. OkHttp 4.12.x** as the brief asked (5.x exists), 4.12.1 since 2026-12-17 (certificate
+  blocklist for CVE-2026-111943). MockWebServer at the same version for tests.
 - **D5. JUnit 4 + kotlinx-coroutines-test + MockWebServer.** No Robolectric: everything
   under test is plain Kotlin. `unitTests.isReturnDefaultValues = true` covers `android.util.Log`.
   Android-only pieces (Keystore cipher, wake locks, alarms, `elapsedRealtime`, SharedPreferences,
@@ -265,7 +266,8 @@ the server contract given by the coordinator.
   Versions (Google Maven, 2026-10-15): Firebase BoM 35.0.1 (firebase-messaging 26.0.0, minSdk
   24, no `minCompileSdk`), google-services plugin 4.5.0, work-runtime-ktx 2.12.0
   (`minCompileSdk` 35, AGP 8.6+). Their transitive androidx pins (core 1.12, lifecycle 2.6.2)
-  are below D3's, so nothing is bumped. `Task.await()` is a 10-line helper instead of
+  are below D3's, so nothing is bumped. Since 2026-12-17: BoM 35.3.0 (firebase-messaging
+  26.0.3), google-services 4.6.0. `Task.await()` is a 10-line helper instead of
   `kotlinx-coroutines-play-services`.
 - **D34. Registration cadence** (`push/PushCoordinator`). The token is (re-)registered with
   `PUT /devices/push` when signed in and any of: the last attempt did not succeed, the FCM
@@ -1762,7 +1764,8 @@ computer on the same Wi-Fi; claude.ai cannot reach a LAN address. Code in `local
   format is in docs/PROTOCOL.md "Plans and Google Play billing".
   - Library: `com.android.billingclient:billing-ktx` **9.1.0** (released 2026-06-18, the
     newest on Google Maven's `maven-metadata.xml` on 2026-10-18; Play requires a recent major
-    for new apps and updates). Checked via context7 (developer.android.com Play Billing docs
+    for new apps and updates); 9.2.1 since 2026-12-17, built and unit-tested but not yet run
+    against Play. 9.1.0 was checked via context7 (developer.android.com Play Billing docs
     and release notes) and against the 9.1.0 AAR's classes with `javap`: `BillingClient.
     newBuilder().setListener().enablePendingPurchases(PendingPurchasesParams.newBuilder().
     enableOneTimeProducts().build()).enableAutoServiceReconnection()` (the no-argument

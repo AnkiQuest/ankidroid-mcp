@@ -41,6 +41,9 @@ data class RequiredVersion(val code: Long, val label: String) {
  * version, and whether we hold its database permission.
  */
 interface AnkiDroidAvailability {
+    /** The checked app identity; static single-app implementations keep a stable identity. */
+    fun selection(): FlashcardSelection? = if (trust() == ProviderTrust.Trusted) FlashcardSelection(FlashcardApp.DEFAULT, 0) else null
+
     /** Whether the provider is genuine AnkiDroid's (D66); only [ProviderTrust.Trusted] counts as installed. */
     fun trust(): ProviderTrust
 
@@ -60,6 +63,8 @@ class AndroidAnkiDroidAvailability(
     private val context: Context,
     private val apps: FlashcardAppResolver,
 ) : AnkiDroidAvailability {
+    override fun selection(): FlashcardSelection? = apps.selection()
+
     /** Trusted while an app is ready; otherwise why AnkiDroid is not used (D66). */
     override fun trust(): ProviderTrust {
         if (ready() != null) {

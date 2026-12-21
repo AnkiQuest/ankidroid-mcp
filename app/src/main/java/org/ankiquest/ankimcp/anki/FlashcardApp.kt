@@ -30,6 +30,9 @@ enum class FlashcardApp(val packageName: String, val authority: String, val perm
     }
 }
 
+/** The ready app and the generation of its selection (never a collection-instance identifier). */
+data class FlashcardSelection(val app: FlashcardApp, val generation: Long)
+
 /** Which flashcard app is used, if any (D65). */
 sealed interface FlashcardAppState {
     /**
@@ -96,6 +99,7 @@ class FlashcardAppResolver(
     build: AppBuild,
 ) {
     private val ankiDroid = AnkiDroidCheck(installed, build)
+    private var generation = 0L
 
     /** The app the last [resolve] returned as ready; read by the provider without new lookups. */
     @Volatile
@@ -106,8 +110,19 @@ class FlashcardAppResolver(
     fun resolve(): FlashcardAppState {
         val candidates = candidates()
         val state = stateOf(candidates)
-        current = (state as? FlashcardAppState.Ready)?.app
+        val next = (state as? FlashcardAppState.Ready)?.app
+        if (current != next) {
+            generation++
+            current = next
+        }
         return state
+    }
+
+    /** Resolve trust and read the selected app/generation together. */
+    @Synchronized
+    fun selection(): FlashcardSelection? {
+        resolve()
+        return current?.let { FlashcardSelection(it, generation) }
     }
 
     /** Why AnkiDroid is or is not used (D66); says why when no app is ready. */
@@ -128,6 +143,7 @@ class FlashcardAppResolver(
                 installed.signerDigests(app.packageName) ?: return false
         }
         choice.save(app, pin)
+        generation++
         return true
     }
 

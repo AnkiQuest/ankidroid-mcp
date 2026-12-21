@@ -228,7 +228,6 @@ class AppGraph(context: Context) {
     val ankiRepository = AnkiDroidRepository(
         provider = ContentResolverAnkiProvider(
             appContext.contentResolver,
-            authority = { flashcardApps.current?.authority },
             log = log,
             clock = AndroidElapsedClock,
         ),

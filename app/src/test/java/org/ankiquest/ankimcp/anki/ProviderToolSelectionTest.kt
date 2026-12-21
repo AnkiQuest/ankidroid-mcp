@@ -18,6 +18,7 @@ import org.junit.Test
 class ProviderToolSelectionTest {
     private class Selection : AnkiDroidAvailability {
         var app = FlashcardApp.ANKIDROID
+        override fun selection() = FlashcardSelection(app, 0)
         override fun trust() = ProviderTrust.Trusted
         override fun hasPermission() = true
         override fun version() = AnkiDroidVersion(22503300, "2.25.3")

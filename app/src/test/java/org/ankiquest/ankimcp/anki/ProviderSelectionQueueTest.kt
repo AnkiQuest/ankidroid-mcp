@@ -15,6 +15,7 @@ import org.junit.Test
 
 class ProviderSelectionQueueTest {
     private class Selection(var app: FlashcardApp?) : AnkiDroidAvailability {
+        override fun selection() = app?.let { FlashcardSelection(it, 0) }
         override fun trust() = if (app == null) ProviderTrust.NotInstalled else ProviderTrust.Trusted
         override fun hasPermission() = app != null
         override fun version() = app?.let { AnkiDroidVersion(22503300, "2.25.3") }

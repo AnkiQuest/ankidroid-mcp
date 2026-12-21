@@ -532,7 +532,649 @@ class AnkiDroidRepository(
                 notes.map { note ->
                     mapOf(
                         FlashCardsContract.Note.MID to note.modelId,
-     …7813 tokens truncated…n                TimeUnit.SECONDS,
+                        FlashCardsContract.Note.FLDS to note.fields.joinToString(FIELD_SEPARATOR),
+                        FlashCardsContract.Note.TAGS to note.tags.joinToString(" "),
+                    )
+                },
+            )
+        }
+
+    /** Replaces note [noteId]'s fields (all of them, in order) and/or its whole tag string. */
+    suspend fun updateNote(noteId: Long, fields: List<String>? = null, tags: List<String>? = null): AnkiResult<Int> =
+        write("updating note $noteId") {
+            update(
+                "notes/$noteId",
+                buildMap {
+                    fields?.let { put(FlashCardsContract.Note.FLDS, it.joinToString(FIELD_SEPARATOR)) }
+                    tags?.let { put(FlashCardsContract.Note.TAGS, it.joinToString(" ")) }
+                },
+            )
+        }
+
+    /** Deletes note [noteId] and its cards. AnkiDroid 2.24 always returns 1; 2.25 a real count. */
+    suspend fun deleteNote(noteId: Long): AnkiResult<Int> =
+        write("deleting note $noteId") { delete("notes/$noteId") }
+
+    suspend fun moveCard(noteId: Long, ord: Int, deckId: Long): AnkiResult<Int> =
+        write("moving the card") {
+            update("notes/$noteId/cards/$ord", mapOf(FlashCardsContract.Card.DECK_ID to deckId))
+        }
+
+    suspend fun setCardFlag(noteId: Long, ord: Int, flag: Int): AnkiResult<Int> =
+        write("flagging the card", RequiredVersion.CARD_FLAGS) {
+            update("notes/$noteId/cards/$ord", mapOf(FlashCardsContract.Card.FLAGS to flag))
+        }
+
+    /**
+     * Manually buries the card. AnkiDroid's `schedule` update catches errors from bury, suspend
+     * and answer and still reports 1, so callers confirm by re-reading the card.
+     */
+    suspend fun buryCard(noteId: Long, ord: Int): AnkiResult<Int> =
+        write("burying the card") { schedule(noteId, ord, FlashCardsContract.ReviewInfo.BURY to 1) }
+
+    suspend fun suspendCard(noteId: Long, ord: Int): AnkiResult<Int> =
+        write("suspending the card") { schedule(noteId, ord, FlashCardsContract.ReviewInfo.SUSPEND to 1) }
+
+    /** Answers the card with [ease] 1-4; [timeTakenMs] is recorded in the review log. */
+    suspend fun answerCard(noteId: Long, ord: Int, ease: Int, timeTakenMs: Long): AnkiResult<Int> =
+        write("recording the review") {
+            schedule(
+                noteId,
+                ord,
+                FlashCardsContract.ReviewInfo.EASE to ease,
+                FlashCardsContract.ReviewInfo.TIME_TAKEN to timeTakenMs,
+            )
+        }
+
+    private fun AnkiProvider.schedule(noteId: Long, ord: Int, vararg values: Pair<String, Any>): ProviderCall<Int> =
+        update(
+            "schedule",
+            mapOf(FlashCardsContract.ReviewInfo.NOTE_ID to noteId, FlashCardsContract.ReviewInfo.CARD_ORD to ord) + values,
+        )
+
+    /** A new note type with [fieldNames] and [templateCount] default templates ("Card N"); its id. */
+    suspend fun createNoteType(name: String, fieldNames: List<String>, templateCount: Int, css: String?): AnkiResult<Long> =
+        write("creating the note type") {
+            insert(
+                "models",
+                buildMap {
+                    put(FlashCardsContract.Model.NAME, name)
+                    put(FlashCardsContract.Model.FIELD_NAMES, fieldNames.joinToString(FIELD_SEPARATOR))
+                    put(FlashCardsContract.Model.NUM_CARDS, templateCount)
+                    css?.let { put(FlashCardsContract.Model.CSS, it) }
+                },
+            )
+        }.idFromUri("creating the note type")
+
+    /** Changes the given note type properties; [cloze] sets the kind (1 = cloze, 0 = standard). */
+    suspend fun updateNoteType(
+        noteTypeId: Long,
+        css: String? = null,
+        latexPre: String? = null,
+        latexPost: String? = null,
+        cloze: Boolean? = null,
+    ): AnkiResult<Int> =
+        write("updating the note type") {
+            update(
+                "models/$noteTypeId",
+                buildMap {
+                    css?.let { put(FlashCardsContract.Model.CSS, it) }
+                    latexPre?.let { put(FlashCardsContract.Model.LATEX_PRE, it) }
+                    latexPost?.let { put(FlashCardsContract.Model.LATEX_POST, it) }
+                    cloze?.let { put(FlashCardsContract.Model.TYPE, if (it) 1 else 0) }
+                },
+            )
+        }
+
+    suspend fun updateTemplate(noteTypeId: Long, ord: Int, name: String? = null, front: String? = null, back: String? = null): AnkiResult<Int> =
+        write("updating the card template") {
+            update(
+                "models/$noteTypeId/templates/$ord",
+                buildMap {
+                    name?.let { put(FlashCardsContract.CardTemplate.NAME, it) }
+                    front?.let { put(FlashCardsContract.CardTemplate.QUESTION_FORMAT, it) }
+                    back?.let { put(FlashCardsContract.CardTemplate.ANSWER_FORMAT, it) }
+                },
+            )
+        }
+
+    /** Appends field [name] to the note type (AnkiDroid cannot insert it elsewhere). */
+    suspend fun addField(noteTypeId: Long, name: String): AnkiResult<String> =
+        write("adding the field") {
+            insert("models/$noteTypeId/fields", mapOf(FlashCardsContract.Model.FIELD_NAME to name))
+        }
+
+    private fun AnkiResult<String>.idFromUri(operation: String): AnkiResult<Long> = when (this) {
+        is AnkiResult.Failure -> this
+        is AnkiResult.Success -> value.substringAfterLast('/').toLongOrNull()?.let { AnkiResult.Success(it) }
+            ?: AnkiResult.OutcomeUnknown(operation, "AnkiDroid answered with an unexpected result ($value)")
+    }
+
+    /**
+     * Runs one provider write [call] exactly once (D57). [operation] names the change for an
+     * [AnkiResult.OutcomeUnknown] message ("adding the note"). A write still queued when the
+     * timeout expires is never sent and reports [AnkiResult.NotResponding]; one that started
+     * and is still unanswered, or whose AnkiDroid died under it (a dead-object error, or a null
+     * from the resolver path, which swallows that error), reports [AnkiResult.OutcomeUnknown].
+     * An `IllegalArgumentException` or `UnsupportedOperationException` from AnkiDroid is its
+     * validation before writing and reports [AnkiResult.Rejected]; any other exception is
+     * [AnkiResult.OutcomeUnknown]. A resolver write that found no provider to send to
+     * ([ProviderUnreachableException]) changed nothing and reports Frozen or Unavailable.
+     * Cancelling the caller while the write is still queued means it is never sent either.
+     */
+    internal suspend fun <T : Any> write(
+        operation: String,
+        minVersion: RequiredVersion = RequiredVersion.TOOL_SET,
+        call: AnkiProvider.() -> ProviderCall<T>,
+    ): AnkiResult<T> {
+        val checked = checkedSelection(minVersion)
+        if (checked is AnkiResult.Failure) {
+            return if (checked == AnkiResult.SelectionChanged) selectionNotSent(operation) else checked
+        }
+        val selection = (checked as AnkiResult.Success).value
+        val bound = provider.bound(selection) { requireSelection(selection) }
+        val limit = writeTimeout() ?: return AnkiResult.NotSent(operation)
+        val state = AtomicInteger(QUEUED)
+        val result = CompletableDeferred<AnkiResult<T>>()
+        try {
+            providerExecutor.execute {
+                if (state.compareAndSet(QUEUED, RUNNING)) {
+                    result.complete(runWriteCall(operation) {
+                        requireSelection(selection)
+                        bound.call()
+                    })
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            return AnkiResult.Busy
+        }
+        val startMs = clock.elapsedMs()
+        val outcome = try {
+            withTimeoutOrNull(limit.ms) { result.await() }
+        } catch (e: CancellationException) {
+            if (state.compareAndSet(QUEUED, ABANDONED)) log.debug("AnkiDroid write ($operation) cancelled while queued; not sent")
+            throw e
+        }
+        if (outcome != null) return outcome
+        val elapsedMs = clock.elapsedMs() - startMs
+        if (state.compareAndSet(QUEUED, ABANDONED)) {
+            log.warn("AnkiDroid write ($operation) still queued after $elapsedMs ms; not sent")
+            return if (limit.byBudget) tooSlow() else AnkiResult.NotResponding(timeoutMs)
+        }
+        // It finished between the timeout and the check: report what really happened.
+        if (result.isCompleted) return result.await()
+        log.warn("AnkiDroid write ($operation) unanswered after $elapsedMs ms; outcome unknown")
+        val waitedS = (elapsedMs + 999) / 1000
+        val reason = if (limit.byBudget) {
+            val budgetS = (currentCoroutineContext()[CallBudget]?.totalMs ?: timeoutMs) / 1000
+            "AnkiDroid did not answer within $waitedS seconds, when this request's $budgetS-second limit was down to " +
+                "the ${CONFIRM_RESERVE_MS / 1000} seconds kept for checking the result"
+        } else {
+            "AnkiDroid did not answer within $waitedS seconds"
+        }
+        return AnkiResult.OutcomeUnknown(operation, reason)
+    }
+
+    private fun <T : Any> runWriteCall(operation: String, call: () -> ProviderCall<T>): AnkiResult<T> = try {
+        val done = call()
+        when {
+            done.value != null -> AnkiResult.Success(done.value)
+            done.viaClient -> AnkiResult.Unavailable("AnkiDroid returned no result for $operation.")
+            else -> AnkiResult.OutcomeUnknown(operation, "AnkiDroid returned no result")
+        }
+    } catch (e: ProviderSelectionChangedException) {
+        selectionNotSent(operation)
+    } catch (e: ProviderDiedException) {
+        AnkiResult.OutcomeUnknown(operation, "AnkiDroid stopped while handling it")
+    } catch (e: ProviderUnreachableException) {
+        freezingOemName?.let { AnkiResult.Frozen(it) }
+            ?: AnkiResult.Unavailable("AnkiDroid could not be reached, so nothing was changed. Open AnkiDroid on the phone, then try again.")
+    } catch (e: SecurityException) {
+        AnkiResult.PermissionDenied
+    } catch (e: IllegalStateException) {
+        if (isStorageNotConfigured(e)) {
+            AnkiResult.NotReady(e.message)
+        } else {
+            AnkiResult.OutcomeUnknown(operation, providerError(e))
+        }
+    } catch (e: IllegalArgumentException) {
+        AnkiResult.Rejected(e.message ?: e.javaClass.simpleName)
+    } catch (e: UnsupportedOperationException) {
+        AnkiResult.Rejected(e.message ?: e.javaClass.simpleName)
+    } catch (e: Exception) {
+        AnkiResult.OutcomeUnknown(operation, providerError(e))
+    }
+
+    private fun selectionNotSent(operation: String) =
+        AnkiResult.NotSent(operation, AnkiResult.NotSentReason.SelectionChanged)
+
+    /** Precheck is bracketed by the same trusted identity, then shared by all calls of a tool. */
+    private suspend fun checkedSelection(minVersion: RequiredVersion?): AnkiResult<FlashcardSelection> {
+        val before = availability.selection()
+        precheck(minVersion)?.let { return it }
+        if (before == null || before != availability.selection()) {
+            return AnkiResult.SelectionChanged
+        }
+        val budget = currentCoroutineContext()[CallBudget]
+        if (budget != null && !budget.bindSelection(before)) {
+            return AnkiResult.SelectionChanged
+        }
+        return AnkiResult.Success(before)
+    }
+
+    private fun requireSelection(selection: FlashcardSelection) {
+        if (availability.selection() != selection) {
+            throw ProviderSelectionChangedException()
+        }
+    }
+
+    /** Install, permission and (unless [minVersion] is null) version checks shared by reads and writes. */
+    private fun precheck(minVersion: RequiredVersion?): AnkiResult.Failure? {
+        when (availability.trust()) {
+            ProviderTrust.Trusted -> {}
+            ProviderTrust.NotInstalled -> return if (availability.needsChoice()) AnkiResult.NoAppChosen else AnkiResult.NotInstalled
+            ProviderTrust.OtherHolder, ProviderTrust.UnknownSigner -> return AnkiResult.Untrusted
+        }
+        if (!availability.hasPermission()) return AnkiResult.PermissionDenied
+        if (minVersion != null) {
+            val version = availability.version() ?: return AnkiResult.NotInstalled
+            if (!version.atLeast(minVersion)) return AnkiResult.Outdated(version.name, minVersion.label)
+        }
+        return null
+    }
+
+    private suspend fun <T : Any> read(
+        noAnswerMessage: String,
+        minVersion: RequiredVersion? = RequiredVersion.TOOL_SET,
+        query: AnkiProvider.() -> ProviderCall<T>,
+    ): AnkiResult<T> {
+        val checked = checkedSelection(minVersion)
+        if (checked is AnkiResult.Failure) {
+            return checked
+        }
+        val selection = (checked as AnkiResult.Success).value
+        val bound = provider.bound(selection) { requireSelection(selection) }
+        val limit = callTimeout() ?: return tooSlow()
+        return queryRetryingNull(noAnswerMessage, limit, bound, { requireSelection(selection) }) {
+            query(bound)
+        }
+    }
+
+    /** The timeout for the next call: [timeoutMs], or less if the caller's [CallBudget] has less left. */
+    private class Limit(val ms: Long, val byBudget: Boolean)
+
+    /** Null when the caller's [CallBudget] is used up. */
+    private suspend fun callTimeout(): Limit? {
+        val budget = currentCoroutineContext()[CallBudget] ?: return Limit(timeoutMs, byBudget = false)
+        val remaining = budget.remainingMs(clock.elapsedMs())
+        return when {
+            remaining <= 0 -> null
+            remaining < timeoutMs -> Limit(remaining, byBudget = true)
+            else -> Limit(timeoutMs, byBudget = false)
+        }
+    }
+
+    /**
+     * The timeout for a write under the caller's [CallBudget] (D57): none is started with less
+     * than [MIN_WRITE_BUDGET_MS] left (null: not sent), and [CONFIRM_RESERVE_MS] stays for the
+     * read that confirms it, so a write that went through can still be confirmed.
+     */
+    private suspend fun writeTimeout(): Limit? {
+        val budget = currentCoroutineContext()[CallBudget] ?: return Limit(timeoutMs, byBudget = false)
+        val remaining = budget.remainingMs(clock.elapsedMs())
+        if (remaining < MIN_WRITE_BUDGET_MS) return null
+        val allowed = remaining - CONFIRM_RESERVE_MS
+        return if (allowed < timeoutMs) Limit(allowed, byBudget = true) else Limit(timeoutMs, byBudget = false)
+    }
+
+    private suspend fun tooSlow(): AnkiResult.TooSlow =
+        AnkiResult.TooSlow(currentCoroutineContext()[CallBudget]?.totalMs ?: timeoutMs).also {
+            log.warn("AnkiDroid calls ran past the ${it.budgetMs} ms budget")
+        }
+
+    /**
+     * Runs [query] until it returns non-null or the retries run out. Still null after that, or
+     * an attempt that hangs, is [AnkiResult.Frozen] on a freezing-OEM phone when every null
+     * came back within [FAST_NULL_MS], otherwise [AnkiResult.Unavailable] with [noAnswerMessage].
+     */
+    private suspend fun <T : Any> queryRetryingNull(
+        noAnswerMessage: String,
+        limit: Limit,
+        bound: AnkiProvider,
+        revalidate: () -> Unit,
+        query: () -> ProviderCall<T>,
+    ): AnkiResult<T> {
+        val startMs = clock.elapsedMs()
+        val nulls = mutableListOf<NullAttempt>()
+        fun nullsSummary(): String {
+            val took = nulls.map { "${it.call.tookMs}${if (it.call.viaClient) "c" else "r"}" }
+            val died = nulls.withIndex().filter { it.value.call.clientDied }.map { it.index + 1 }
+            val diedText = if (died.isEmpty()) "" else ", client died on attempts $died"
+            return "AnkiDroid null cursor x${nulls.size} at ${nulls.map { it.startMs }} ms (took $took ms)$diedText"
+        }
+        fun frozenOrUnavailable(): AnkiResult<T> =
+            if (freezingOemName != null && nulls.all { it.fast }) {
+                AnkiResult.Frozen(freezingOemName)
+            } else {
+                AnkiResult.Unavailable(noAnswerMessage)
+            }
+        val outcome = withTimeoutOrNull(limit.ms) {
+            var result: AnkiResult<ProviderCall<T>>
+            while (true) {
+                val attemptStartMs = clock.elapsedMs() - startMs
+                val watched = freezingOemName != null && bound.isClientHeld()
+                var frozenWhy = ""
+                val attemptResult = if (watched) {
+                    awaitUnlessFrozen({ revalidate(); query() }, bound, revalidate) { frozenWhy = it }
+                } else {
+                    submit {
+                        revalidate()
+                        AnkiResult.Success(query())
+                    }
+                }
+                result = attemptResult ?: run {
+                    val prefix = if (nulls.isEmpty()) "AnkiDroid query" else "${nullsSummary()}, then attempt ${nulls.size + 1}"
+                    log.warn("$prefix $frozenWhy")
+                    return@withTimeoutOrNull frozenOrUnavailable()
+                }
+                val call = (result as? AnkiResult.Success)?.value
+                if (call == null || call.value != null) break
+                val endMs = clock.elapsedMs() - startMs
+                nulls += NullAttempt(attemptStartMs, call)
+                val delayMs = nullRetryDelaysMs.getOrNull(nulls.size - 1)
+                if (delayMs == null || endMs + delayMs > nullRetryBudgetMs) {
+                    log.warn("${nullsSummary()}, gave up")
+                    return@withTimeoutOrNull frozenOrUnavailable()
+                }
+                delay(delayMs)
+            }
+            if (nulls.isNotEmpty()) {
+                val attempt = nulls.size + 1
+                val elapsedMs = clock.elapsedMs() - startMs
+                if (result is AnkiResult.Success) {
+                    log.info("${nullsSummary()}, recovered on attempt $attempt after $elapsedMs ms")
+                } else {
+                    log.warn("${nullsSummary()}, then attempt $attempt failed after $elapsedMs ms")
+                }
+            }
+            when (result) {
+                is AnkiResult.Success -> AnkiResult.Success(checkNotNull(result.value.value))
+                is AnkiResult.Failure -> result
+            }
+        }
+        if (outcome != null) return outcome
+        val elapsedMs = clock.elapsedMs() - startMs
+        val prefix = if (nulls.isEmpty()) "AnkiDroid query" else "${nullsSummary()}, then"
+        log.warn("$prefix timed out after $elapsedMs ms")
+        return if (limit.byBudget) tooSlow() else AnkiResult.NotResponding(timeoutMs)
+    }
+
+    /**
+     * Waits for a held-client [attempt] on a freezing-OEM phone without mistaking a slow
+     * AnkiDroid for a frozen one (D57). If it has not answered [attemptTimeoutMs] after it started
+     * on a thread (time queued for a thread does not count), a cheap
+     * probe (the deck list, ids only; no schedule lock, no cap of its own beyond
+     * [probeTimeoutMs]) runs alongside it. No answer to the probe either: AnkiDroid is frozen,
+     * the attempt is abandoned and null is returned. A binder call cannot be cancelled
+     * (AnkiDroid's provider ignores CancellationSignal, and creating one is itself a binder
+     * call), so the abandoned call keeps its thread until AnkiDroid answers and its result is
+     * discarded; such threads are counted as stuck until they finish. The probe's second counts
+     * from when it actually starts on a thread, not from when it is queued: a probe waiting for a
+     * free thread says nothing about AnkiDroid (a busy pool). The probe answered: the attempt
+     * keeps going until the caller's overall limit, which reports TooSlow or NotResponding
+     * rather than Frozen. An attempt (or probe) that cannot start because every pool thread is
+     * held by a call already abandoned as frozen will never start: Frozen at once.
+     * [frozen] receives the log wording when null is returned.
+     */
+    private suspend fun <R : Any> awaitUnlessFrozen(
+        query: () -> ProviderCall<R>,
+        bound: AnkiProvider,
+        revalidate: () -> Unit,
+        frozen: (String) -> Unit,
+    ): AnkiResult<ProviderCall<R>>? = coroutineScope {
+        val call = Tracked()
+        val running = async(start = CoroutineStart.UNDISPATCHED) { submit { call.run { AnkiResult.Success(query()) } } }
+        // Time queued for a free thread says nothing about AnkiDroid: the attempt's clock starts when it does.
+        while (!call.isStarted) {
+            if (running.isCompleted) return@coroutineScope running.await()
+            if (pinned()) {
+                running.cancel()
+                frozen("could not start: every provider thread is held by a call AnkiDroid never answered")
+                return@coroutineScope null
+            }
+            delay(START_POLL_MS)
+        }
+        withTimeoutOrNull(attemptTimeoutMs) { running.await() }?.let { return@coroutineScope it }
+        val probeCall = Tracked()
+        val probe = async(start = CoroutineStart.UNDISPATCHED) {
+            submit {
+                probeCall.run {
+                    revalidate()
+                    AnkiResult.Success(bound.query("decks", PROBE_PROJECTION))
+                }
+            }
+        }
+        var waitedForThread = false
+        while (!probeCall.isStarted) {
+            if (call.isFinished || running.isCompleted) {
+                probe.cancel()
+                return@coroutineScope running.await()
+            }
+            if (pinned()) {
+                call.abandonAsFrozen()
+                running.cancel()
+                probe.cancel()
+                frozen("hung for $attemptTimeoutMs ms and every other provider thread is held by a call AnkiDroid never answered")
+                return@coroutineScope null
+            }
+            if (!waitedForThread) {
+                log.info("AnkiDroid query still running after $attemptTimeoutMs ms; a probe is still waiting for a free thread")
+            }
+            waitedForThread = true
+            delay(START_POLL_MS)
+        }
+        val answer = withTimeoutOrNull(probeTimeoutMs) { probe.await() }
+        if (answer == AnkiResult.SelectionChanged) {
+            running.cancel()
+            return@coroutineScope AnkiResult.SelectionChanged
+        }
+        val alive = answer != null && !(answer is AnkiResult.Success && answer.value.value == null)
+        if (!alive) {
+            call.abandonAsFrozen()
+            probeCall.abandonAsFrozen()
+            running.cancel()
+            probe.cancel()
+            frozen("hung for $attemptTimeoutMs ms and a probe got no answer within $probeTimeoutMs ms")
+            return@coroutineScope null
+        }
+        val late = if (waitedForThread) " (the probe first waited for a free thread)" else ""
+        log.info("AnkiDroid query still running after $attemptTimeoutMs ms; AnkiDroid answered a probe$late, so waiting")
+        running.await()
+    }
+
+    /** Provider threads held by calls abandoned as frozen that have not returned yet. */
+    private val stuckFrozen = AtomicInteger()
+
+    private fun pinned() = stuckFrozen.get() >= poolSize
+
+    /** A provider call's lifecycle, so a frozen call's thread is counted as stuck until it returns. */
+    private inner class Tracked {
+        private var started = false
+        private var finished = false
+        private var abandoned = false
+
+        val isStarted: Boolean get() = synchronized(this) { started }
+        val isFinished: Boolean get() = synchronized(this) { finished }
+
+        fun <T> run(block: () -> T): T {
+            synchronized(this) { started = true }
+            try {
+                return block()
+            } finally {
+                synchronized(this) {
+                    finished = true
+                    if (abandoned) stuckFrozen.decrementAndGet()
+                }
+            }
+        }
+
+        fun abandonAsFrozen() = synchronized(this) {
+            if (started && !finished && !abandoned) {
+                abandoned = true
+                stuckFrozen.incrementAndGet()
+            }
+        }
+    }
+
+    private suspend fun <T> submit(block: () -> AnkiResult<T>): AnkiResult<T> {
+        val result = CompletableDeferred<AnkiResult<T>>()
+        try {
+            providerExecutor.execute {
+                // Still queued when the caller gave up: don't send AnkiDroid a query nobody waits for.
+                if (result.isActive) result.complete(runProviderCall(block))
+            }
+        } catch (_: RejectedExecutionException) {
+            return AnkiResult.Busy
+        }
+        try {
+            return result.await()
+        } finally {
+            result.cancel()
+        }
+    }
+
+    private fun <T> runProviderCall(block: () -> AnkiResult<T>): AnkiResult<T> = try {
+        block()
+    } catch (e: ProviderSelectionChangedException) {
+        AnkiResult.SelectionChanged
+    } catch (e: SecurityException) {
+        AnkiResult.PermissionDenied
+    } catch (e: IllegalStateException) {
+        if (isStorageNotConfigured(e)) {
+            AnkiResult.NotReady(e.message)
+        } else {
+            AnkiResult.Unavailable(providerError(e))
+        }
+    } catch (e: ScheduleBusyException) {
+        AnkiResult.Busy
+    } catch (e: ProviderDiedException) {
+        // Only through the resolver: the pin handles a dead held client itself (D51).
+        AnkiResult.Unavailable("AnkiDroid stopped answering while sending the results. Ask again.")
+    } catch (e: Exception) {
+        // IllegalArgumentException (an invalid search, with AnkiDroid's explanation as far as it
+        // crosses the binder), and the RuntimeException the binder layer raises for an exception
+        // AnkiDroid cannot send back (e.g. a bad `re:` regex failing inside the database). Only a
+        // RemoteException means a dead client, and the pin has handled that before here (D57).
+        AnkiResult.Rejected(e.message ?: e.javaClass.simpleName)
+    }
+
+    companion object {
+        /** Most cards one provider call may render; AnkiDroid 2.24/2.25 render every card a non-id query returns (D57). */
+        const val MAX_CARDS_PER_CALL = 100
+
+        /** How long a schedule query waits for its turn behind another one before reporting busy. */
+        const val SCHEDULE_LOCK_WAIT_MS = 3_000L
+
+        /**
+         * Below the 25 s tunnel request timeout so the user gets this readable tool error
+         * rather than a generic 504.
+         */
+        const val DEFAULT_TIMEOUT_MS = 20_000L
+
+        /** Four attempts over about 2 s (D51). */
+        val NULL_RETRY_DELAYS_MS = listOf(250L, 750L, 1_000L)
+
+        /**
+         * No retry starts later than this after the first attempt. Above the 2 s the delays add
+         * up to, so the attempts' own time does not cut off the last one.
+         */
+        const val NULL_RETRY_BUDGET_MS = 2_500L
+
+        /** A null cursor faster than this is the freezer refusing the provider lookup (D51). */
+        const val FAST_NULL_MS = 100L
+
+        /**
+         * An attempt still unanswered after this is held by the freezer (D51). Short because the
+         * freezer refreezes our own process 5-8 s after a thaw.
+         */
+        const val ATTEMPT_TIMEOUT_MS = 2_500L
+
+        /** A write is not started with less of the tool's budget left than this (D57). */
+        const val MIN_WRITE_BUDGET_MS = 3_000L
+
+        /** Budget kept back from a write for the read that confirms it (D57). */
+        const val CONFIRM_RESERVE_MS = 2_000L
+
+        /** How long the freeze probe may take; the deck list normally answers in about 10 ms (D57). */
+        const val PROBE_TIMEOUT_MS = 1_000L
+
+        /** How often the freeze watch checks whether a queued call has started. */
+        private const val START_POLL_MS = 50L
+
+        /** The freeze probe's projection: deck ids only. */
+        private val PROBE_PROJECTION = listOf(FlashCardsContract.Deck.DECK_ID)
+
+        /** Upper bound on threads that a hung AnkiDroid can pin. */
+        const val MAX_PROVIDER_THREADS = 4
+
+        /** Calls that may wait for a free provider thread before new ones are rejected as busy. */
+        const val PROVIDER_QUEUE_CAPACITY = 8
+
+        private const val QUEUED = 0
+        private const val RUNNING = 1
+        private const val ABANDONED = 2
+
+        private val DECK_PROJECTION = listOf(
+            FlashCardsContract.Deck.DECK_ID,
+            FlashCardsContract.Deck.DECK_NAME,
+            FlashCardsContract.Deck.DECK_COUNTS,
+            FlashCardsContract.Deck.DECK_DYN,
+        )
+
+        private val DECK_OPTIONS_PROJECTION = listOf(
+            FlashCardsContract.Deck.DECK_ID,
+            FlashCardsContract.Deck.DECK_NAME,
+            FlashCardsContract.Deck.DECK_DYN,
+            FlashCardsContract.Deck.OPTIONS,
+        )
+
+        private val NOTE_TYPE_PROJECTION = listOf(
+            FlashCardsContract.Model._ID,
+            FlashCardsContract.Model.NAME,
+            FlashCardsContract.Model.FIELD_NAMES,
+            FlashCardsContract.Model.CSS,
+            FlashCardsContract.Model.LATEX_PRE,
+            FlashCardsContract.Model.LATEX_POST,
+            FlashCardsContract.Model.TYPE,
+        )
+
+        private val TEMPLATE_PROJECTION = listOf(
+            FlashCardsContract.CardTemplate.ORD,
+            FlashCardsContract.CardTemplate.NAME,
+            FlashCardsContract.CardTemplate.QUESTION_FORMAT,
+            FlashCardsContract.CardTemplate.ANSWER_FORMAT,
+        )
+
+        /** The card search's fast path: AnkiDroid builds no card objects when only `_id` is asked for. */
+        private val ID_ONLY = listOf(FlashCardsContract.Card._ID)
+
+        /**
+         * Up to [maxThreads] threads (started per call until the limit, idle ones exit after 60 s),
+         * then a FIFO queue of [queueCapacity]. When that is full too, `execute` throws
+         * [RejectedExecutionException], which [AnkiDroidRepository] reports as [AnkiResult.Busy].
+         */
+        fun newProviderExecutor(
+            maxThreads: Int = MAX_PROVIDER_THREADS,
+            queueCapacity: Int = PROVIDER_QUEUE_CAPACITY,
+        ): ThreadPoolExecutor {
+            val count = AtomicInteger()
+            // core == max: with a bounded queue, threads above the core size would only start once
+            // the queue is full, so calls would wait behind a stuck one while threads were free.
+            return ThreadPoolExecutor(
+                maxThreads,
+                maxThreads,
+                60L,
+                TimeUnit.SECONDS,
                 ArrayBlockingQueue(queueCapacity),
                 { r -> Thread(r, "anki-provider-${count.incrementAndGet()}").apply { isDaemon = true } },
                 ThreadPoolExecutor.AbortPolicy(),

@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -138,6 +139,13 @@ class CallBudget(val totalMs: Long) : AbstractCoroutineContextElement(CallBudget
     companion object Key : CoroutineContext.Key<CallBudget>
 
     private val startMs = AtomicLong(Long.MIN_VALUE)
+    private val selection = AtomicReference<FlashcardSelection?>()
+
+    /** The first provider-dependent operation binds the whole tool to this identity. */
+    fun bindSelection(current: FlashcardSelection): Boolean {
+        selection.compareAndSet(null, current)
+        return selection.get() == current
+    }
 
     /** Milliseconds left at [nowMs]; the first call starts the budget. */
     fun remainingMs(nowMs: Long): Long {
@@ -210,10 +218,24 @@ sealed interface AnkiResult<out T> {
             "phone before repeating it."
     }
 
-    /** A write that was not sent because the tool's budget was nearly used up; nothing changed (D57). */
-    data class NotSent(val operation: String) : Failure {
-        override val message = "Did not send $operation to AnkiDroid: this request had less than " +
-            "${AnkiDroidRepository.MIN_WRITE_BUDGET_MS / 1000} seconds left. Nothing was changed; ask again."
+    enum class NotSentReason { Budget, SelectionChanged }
+
+    /**
+     * A write that was not sent, so nothing changed: the tool's budget was nearly used up (D57), or the chosen
+     * flashcard app is no longer the one the tool started with.
+     */
+    data class NotSent(val operation: String, val reason: NotSentReason = NotSentReason.Budget) : Failure {
+        override val message = when (reason) {
+            NotSentReason.Budget -> "Did not send $operation to AnkiDroid: this request had less than " +
+                "${AnkiDroidRepository.MIN_WRITE_BUDGET_MS / 1000} seconds left. Nothing was changed; ask again."
+            NotSentReason.SelectionChanged -> "Did not send $operation: the chosen flashcard app changed or is no longer ready. " +
+                "This operation changed nothing; check any earlier operations before asking again."
+        }
+    }
+
+    /** The tool's selected app is no longer the checked app; do not read from a replacement. */
+    data object SelectionChanged : Failure {
+        override val message = "The chosen flashcard app changed or is no longer ready. Ask again for the current app."
     }
 
     /** The calls of one tool together ran past its [CallBudget] (D57). */
@@ -328,7 +350,7 @@ class AnkiDroidRepository(
     suspend fun listDecks(minVersion: RequiredVersion? = RequiredVersion.TOOL_SET): AnkiResult<List<Deck>> {
         val noAnswer = "AnkiDroid did not answer the deck query. Open AnkiDroid on the phone once, then ask again."
         return read(noAnswer, minVersion) {
-            provider.query("decks", DECK_PROJECTION).map { rows ->
+            query("decks", DECK_PROJECTION).map { rows ->
                 rows.mapNotNull { row ->
                     val id = row.long(FlashCardsContract.Deck.DECK_ID) ?: return@mapNotNull null
                     val name = row.string(FlashCardsContract.Deck.DECK_NAME) ?: ""
@@ -347,7 +369,7 @@ class AnkiDroidRepository(
     /** All decks with their options group JSON (`configDictForDeckId`). */
     suspend fun listDeckOptions(): AnkiResult<List<DeckOptions>> =
         read("AnkiDroid did not answer the deck options query. Open AnkiDroid on the phone once, then ask again.") {
-            provider.query("decks", DECK_OPTIONS_PROJECTION).map { rows ->
+            query("decks", DECK_OPTIONS_PROJECTION).map { rows ->
                 rows.mapNotNull { row ->
                     val id = row.long(FlashCardsContract.Deck.DECK_ID) ?: return@mapNotNull null
                     val name = row.string(FlashCardsContract.Deck.DECK_NAME) ?: ""
@@ -364,7 +386,7 @@ class AnkiDroidRepository(
 
     suspend fun listNoteTypes(): AnkiResult<List<NoteType>> =
         read("AnkiDroid did not answer the note type query. Open AnkiDroid on the phone once, then ask again.") {
-            provider.query("models", NOTE_TYPE_PROJECTION).map { rows ->
+            query("models", NOTE_TYPE_PROJECTION).map { rows ->
                 rows.mapNotNull { row ->
                     NoteType(
                         id = row.long(FlashCardsContract.Model._ID) ?: return@mapNotNull null,
@@ -382,7 +404,7 @@ class AnkiDroidRepository(
     /** Card templates of note type [noteTypeId], in template order. */
     suspend fun listTemplates(noteTypeId: Long): AnkiResult<List<CardTemplate>> =
         read("AnkiDroid did not answer the template query. Open AnkiDroid on the phone once, then ask again.") {
-            provider.query("models/$noteTypeId/templates", TEMPLATE_PROJECTION).map { rows ->
+            query("models/$noteTypeId/templates", TEMPLATE_PROJECTION).map { rows ->
                 rows.mapNotNull { row ->
                     CardTemplate(
                         ord = row.long(FlashCardsContract.CardTemplate.ORD)?.toInt() ?: return@mapNotNull null,
@@ -406,21 +428,21 @@ class AnkiDroidRepository(
      */
     suspend fun searchNotes(query: String, fields: Set<NoteField> = emptySet()): AnkiResult<List<NoteData>> {
         val noAnswer = "AnkiDroid did not answer the note search. Open AnkiDroid on the phone once, then ask again."
-        val cards = read(noAnswer) { provider.query("cards", ID_ONLY, query) }
+        val cards = read(noAnswer) { query("cards", ID_ONLY, query) }
         when (cards) {
             is AnkiResult.Failure -> return cards
             is AnkiResult.Success -> if (cards.value.isEmpty()) return AnkiResult.Success(emptyList())
         }
         val projection = listOf(FlashCardsContract.Note._ID) + NoteField.entries.filter { it in fields }.map { it.column }
         return read(noAnswer) {
-            provider.query("notes", projection, query).map { rows -> rows.mapNotNull(::noteOf).sortedBy { it.id } }
+            query("notes", projection, query).map { rows -> rows.mapNotNull(::noteOf).sortedBy { it.id } }
         }
     }
 
     /** Ids of the cards matching [query], ascending. Only asks AnkiDroid for ids, which it answers without rendering cards. */
     suspend fun searchCardIds(query: String): AnkiResult<List<Long>> =
         read("AnkiDroid did not answer the card search. Open AnkiDroid on the phone once, then ask again.") {
-            provider.query("cards", ID_ONLY, query).map { rows ->
+            query("cards", ID_ONLY, query).map { rows ->
                 rows.mapNotNull { it.long(FlashCardsContract.Card._ID) }.sorted()
             }
         }
@@ -432,7 +454,7 @@ class AnkiDroidRepository(
     suspend fun searchCards(query: String, fields: Set<CardField>): AnkiResult<List<CardData>> {
         val projection = listOf(FlashCardsContract.Card._ID) + CardField.entries.filter { it in fields }.map { it.column }
         return read("AnkiDroid did not answer the card search. Open AnkiDroid on the phone once, then ask again.") {
-            provider.query("cards", projection, query).map { rows -> rows.mapNotNull(::cardOf).sortedBy { it.id } }
+            query("cards", projection, query).map { rows -> rows.mapNotNull(::cardOf).sortedBy { it.id } }
         }
     }
 
@@ -476,7 +498,7 @@ class AnkiDroidRepository(
         read("AnkiDroid did not answer the schedule query. Open AnkiDroid on the phone once, then ask again.") {
             if (!scheduleLock.tryLock()) throw ScheduleBusyException()
             try {
-                provider.query(
+                query(
                     "schedule",
                     listOf(FlashCardsContract.ReviewInfo.NOTE_ID, FlashCardsContract.ReviewInfo.CARD_ORD),
                     "limit=?,deckID=?",
@@ -498,7 +520,7 @@ class AnkiDroidRepository(
     /** Creates deck [name] (AnkiDroid refuses an existing or invalid name); its id. */
     suspend fun createDeck(name: String): AnkiResult<Long> =
         write("creating the deck") {
-            provider.insert("decks", mapOf(FlashCardsContract.Deck.DECK_NAME to name))
+            insert("decks", mapOf(FlashCardsContract.Deck.DECK_NAME to name))
         }.idFromUri("creating the deck")
 
     /**
@@ -508,7 +530,7 @@ class AnkiDroidRepository(
      */
     suspend fun addNotesToDeck(deckId: Long, notes: List<NewNote>): AnkiResult<Int> =
         write("adding the notes") {
-            provider.bulkInsert(
+            bulkInsert(
                 "notes?${FlashCardsContract.Note.DECK_ID_QUERY_PARAM}=$deckId",
                 notes.map { note ->
                     mapOf(
@@ -523,7 +545,7 @@ class AnkiDroidRepository(
     /** Replaces note [noteId]'s fields (all of them, in order) and/or its whole tag string. */
     suspend fun updateNote(noteId: Long, fields: List<String>? = null, tags: List<String>? = null): AnkiResult<Int> =
         write("updating note $noteId") {
-            provider.update(
+            update(
                 "notes/$noteId",
                 buildMap {
                     fields?.let { put(FlashCardsContract.Note.FLDS, it.joinToString(FIELD_SEPARATOR)) }
@@ -534,16 +556,16 @@ class AnkiDroidRepository(
 
     /** Deletes note [noteId] and its cards. AnkiDroid 2.24 always returns 1; 2.25 a real count. */
     suspend fun deleteNote(noteId: Long): AnkiResult<Int> =
-        write("deleting note $noteId") { provider.delete("notes/$noteId") }
+        write("deleting note $noteId") { delete("notes/$noteId") }
 
     suspend fun moveCard(noteId: Long, ord: Int, deckId: Long): AnkiResult<Int> =
         write("moving the card") {
-            provider.update("notes/$noteId/cards/$ord", mapOf(FlashCardsContract.Card.DECK_ID to deckId))
+            update("notes/$noteId/cards/$ord", mapOf(FlashCardsContract.Card.DECK_ID to deckId))
         }
 
     suspend fun setCardFlag(noteId: Long, ord: Int, flag: Int): AnkiResult<Int> =
         write("flagging the card", RequiredVersion.CARD_FLAGS) {
-            provider.update("notes/$noteId/cards/$ord", mapOf(FlashCardsContract.Card.FLAGS to flag))
+            update("notes/$noteId/cards/$ord", mapOf(FlashCardsContract.Card.FLAGS to flag))
         }
 
     /**
@@ -567,8 +589,8 @@ class AnkiDroidRepository(
             )
         }
 
-    private fun schedule(noteId: Long, ord: Int, vararg values: Pair<String, Any>): ProviderCall<Int> =
-        provider.update(
+    private fun AnkiProvider.schedule(noteId: Long, ord: Int, vararg values: Pair<String, Any>): ProviderCall<Int> =
+        update(
             "schedule",
             mapOf(FlashCardsContract.ReviewInfo.NOTE_ID to noteId, FlashCardsContract.ReviewInfo.CARD_ORD to ord) + values,
         )
@@ -576,7 +598,7 @@ class AnkiDroidRepository(
     /** A new note type with [fieldNames] and [templateCount] default templates ("Card N"); its id. */
     suspend fun createNoteType(name: String, fieldNames: List<String>, templateCount: Int, css: String?): AnkiResult<Long> =
         write("creating the note type") {
-            provider.insert(
+            insert(
                 "models",
                 buildMap {
                     put(FlashCardsContract.Model.NAME, name)
@@ -596,7 +618,7 @@ class AnkiDroidRepository(
         cloze: Boolean? = null,
     ): AnkiResult<Int> =
         write("updating the note type") {
-            provider.update(
+            update(
                 "models/$noteTypeId",
                 buildMap {
                     css?.let { put(FlashCardsContract.Model.CSS, it) }
@@ -609,7 +631,7 @@ class AnkiDroidRepository(
 
     suspend fun updateTemplate(noteTypeId: Long, ord: Int, name: String? = null, front: String? = null, back: String? = null): AnkiResult<Int> =
         write("updating the card template") {
-            provider.update(
+            update(
                 "models/$noteTypeId/templates/$ord",
                 buildMap {
                     name?.let { put(FlashCardsContract.CardTemplate.NAME, it) }
@@ -622,7 +644,7 @@ class AnkiDroidRepository(
     /** Appends field [name] to the note type (AnkiDroid cannot insert it elsewhere). */
     suspend fun addField(noteTypeId: Long, name: String): AnkiResult<String> =
         write("adding the field") {
-            provider.insert("models/$noteTypeId/fields", mapOf(FlashCardsContract.Model.FIELD_NAME to name))
+            insert("models/$noteTypeId/fields", mapOf(FlashCardsContract.Model.FIELD_NAME to name))
         }
 
     private fun AnkiResult<String>.idFromUri(operation: String): AnkiResult<Long> = when (this) {
@@ -646,15 +668,25 @@ class AnkiDroidRepository(
     internal suspend fun <T : Any> write(
         operation: String,
         minVersion: RequiredVersion = RequiredVersion.TOOL_SET,
-        call: () -> ProviderCall<T>,
+        call: AnkiProvider.() -> ProviderCall<T>,
     ): AnkiResult<T> {
-        precheck(minVersion)?.let { return it }
+        val checked = checkedSelection(minVersion)
+        if (checked is AnkiResult.Failure) {
+            return if (checked == AnkiResult.SelectionChanged) selectionNotSent(operation) else checked
+        }
+        val selection = (checked as AnkiResult.Success).value
+        val bound = provider.bound(selection) { requireSelection(selection) }
         val limit = writeTimeout() ?: return AnkiResult.NotSent(operation)
         val state = AtomicInteger(QUEUED)
         val result = CompletableDeferred<AnkiResult<T>>()
         try {
             providerExecutor.execute {
-                if (state.compareAndSet(QUEUED, RUNNING)) result.complete(runWriteCall(operation, call))
+                if (state.compareAndSet(QUEUED, RUNNING)) {
+                    result.complete(runWriteCall(operation) {
+                        requireSelection(selection)
+                        bound.call()
+                    })
+                }
             }
         } catch (_: RejectedExecutionException) {
             return AnkiResult.Busy
@@ -693,6 +725,8 @@ class AnkiDroidRepository(
             done.viaClient -> AnkiResult.Unavailable("AnkiDroid returned no result for $operation.")
             else -> AnkiResult.OutcomeUnknown(operation, "AnkiDroid returned no result")
         }
+    } catch (e: ProviderSelectionChangedException) {
+        selectionNotSent(operation)
     } catch (e: ProviderDiedException) {
         AnkiResult.OutcomeUnknown(operation, "AnkiDroid stopped while handling it")
     } catch (e: ProviderUnreachableException) {
@@ -714,6 +748,29 @@ class AnkiDroidRepository(
         AnkiResult.OutcomeUnknown(operation, providerError(e))
     }
 
+    private fun selectionNotSent(operation: String) =
+        AnkiResult.NotSent(operation, AnkiResult.NotSentReason.SelectionChanged)
+
+    /** Precheck is bracketed by the same trusted identity, then shared by all calls of a tool. */
+    private suspend fun checkedSelection(minVersion: RequiredVersion?): AnkiResult<FlashcardSelection> {
+        val before = availability.selection()
+        precheck(minVersion)?.let { return it }
+        if (before == null || before != availability.selection()) {
+            return AnkiResult.SelectionChanged
+        }
+        val budget = currentCoroutineContext()[CallBudget]
+        if (budget != null && !budget.bindSelection(before)) {
+            return AnkiResult.SelectionChanged
+        }
+        return AnkiResult.Success(before)
+    }
+
+    private fun requireSelection(selection: FlashcardSelection) {
+        if (availability.selection() != selection) {
+            throw ProviderSelectionChangedException()
+        }
+    }
+
     /** Install, permission and (unless [minVersion] is null) version checks shared by reads and writes. */
     private fun precheck(minVersion: RequiredVersion?): AnkiResult.Failure? {
         when (availability.trust()) {
@@ -732,11 +789,18 @@ class AnkiDroidRepository(
     private suspend fun <T : Any> read(
         noAnswerMessage: String,
         minVersion: RequiredVersion? = RequiredVersion.TOOL_SET,
-        query: () -> ProviderCall<T>,
+        query: AnkiProvider.() -> ProviderCall<T>,
     ): AnkiResult<T> {
-        precheck(minVersion)?.let { return it }
+        val checked = checkedSelection(minVersion)
+        if (checked is AnkiResult.Failure) {
+            return checked
+        }
+        val selection = (checked as AnkiResult.Success).value
+        val bound = provider.bound(selection) { requireSelection(selection) }
         val limit = callTimeout() ?: return tooSlow()
-        return queryRetryingNull(noAnswerMessage, limit, query)
+        return queryRetryingNull(noAnswerMessage, limit, bound, { requireSelection(selection) }) {
+            query(bound)
+        }
     }
 
     /** The timeout for the next call: [timeoutMs], or less if the caller's [CallBudget] has less left. */
@@ -776,7 +840,13 @@ class AnkiDroidRepository(
      * an attempt that hangs, is [AnkiResult.Frozen] on a freezing-OEM phone when every null
      * came back within [FAST_NULL_MS], otherwise [AnkiResult.Unavailable] with [noAnswerMessage].
      */
-    private suspend fun <T : Any> queryRetryingNull(noAnswerMessage: String, limit: Limit, query: () -> ProviderCall<T>): AnkiResult<T> {
+    private suspend fun <T : Any> queryRetryingNull(
+        noAnswerMessage: String,
+        limit: Limit,
+        bound: AnkiProvider,
+        revalidate: () -> Unit,
+        query: () -> ProviderCall<T>,
+    ): AnkiResult<T> {
         val startMs = clock.elapsedMs()
         val nulls = mutableListOf<NullAttempt>()
         fun nullsSummary(): String {
@@ -795,12 +865,15 @@ class AnkiDroidRepository(
             var result: AnkiResult<ProviderCall<T>>
             while (true) {
                 val attemptStartMs = clock.elapsedMs() - startMs
-                val watched = freezingOemName != null && provider.isClientHeld()
+                val watched = freezingOemName != null && bound.isClientHeld()
                 var frozenWhy = ""
                 val attemptResult = if (watched) {
-                    awaitUnlessFrozen(query) { frozenWhy = it }
+                    awaitUnlessFrozen({ revalidate(); query() }, bound, revalidate) { frozenWhy = it }
                 } else {
-                    submit { AnkiResult.Success(query()) }
+                    submit {
+                        revalidate()
+                        AnkiResult.Success(query())
+                    }
                 }
                 result = attemptResult ?: run {
                     val prefix = if (nulls.isEmpty()) "AnkiDroid query" else "${nullsSummary()}, then attempt ${nulls.size + 1}"
@@ -858,6 +931,8 @@ class AnkiDroidRepository(
      */
     private suspend fun <R : Any> awaitUnlessFrozen(
         query: () -> ProviderCall<R>,
+        bound: AnkiProvider,
+        revalidate: () -> Unit,
         frozen: (String) -> Unit,
     ): AnkiResult<ProviderCall<R>>? = coroutineScope {
         val call = Tracked()
@@ -875,7 +950,12 @@ class AnkiDroidRepository(
         withTimeoutOrNull(attemptTimeoutMs) { running.await() }?.let { return@coroutineScope it }
         val probeCall = Tracked()
         val probe = async(start = CoroutineStart.UNDISPATCHED) {
-            submit { probeCall.run { AnkiResult.Success(provider.query("decks", PROBE_PROJECTION)) } }
+            submit {
+                probeCall.run {
+                    revalidate()
+                    AnkiResult.Success(bound.query("decks", PROBE_PROJECTION))
+                }
+            }
         }
         var waitedForThread = false
         while (!probeCall.isStarted) {
@@ -897,6 +977,10 @@ class AnkiDroidRepository(
             delay(START_POLL_MS)
         }
         val answer = withTimeoutOrNull(probeTimeoutMs) { probe.await() }
+        if (answer == AnkiResult.SelectionChanged) {
+            running.cancel()
+            return@coroutineScope AnkiResult.SelectionChanged
+        }
         val alive = answer != null && !(answer is AnkiResult.Success && answer.value.value == null)
         if (!alive) {
             call.abandonAsFrozen()
@@ -964,6 +1048,8 @@ class AnkiDroidRepository(
 
     private fun <T> runProviderCall(block: () -> AnkiResult<T>): AnkiResult<T> = try {
         block()
+    } catch (e: ProviderSelectionChangedException) {
+        AnkiResult.SelectionChanged
     } catch (e: SecurityException) {
         AnkiResult.PermissionDenied
     } catch (e: IllegalStateException) {

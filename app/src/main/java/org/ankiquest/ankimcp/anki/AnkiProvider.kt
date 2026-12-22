@@ -38,6 +38,9 @@ data class ProviderCall<out T>(
  */
 class ProviderUnreachableException(message: String?) : Exception(message)
 
+/** Selection revalidation failed before dispatch; no new provider call was sent. */
+class ProviderSelectionChangedException : Exception("Flashcard app selection changed")
+
 /**
  * AnkiDroid's ContentProvider as plain Kotlin types. Paths are relative to the provider's
  * authority (`notes`, `models/123/templates`, `notes?deckId=1`). Implementations are blocking
@@ -51,6 +54,9 @@ class ProviderUnreachableException(message: String?) : Exception(message)
  * the resolver could not even route throws [ProviderUnreachableException].
  */
 interface AnkiProvider {
+    /** Static providers are already bound. A provider for multiple apps must return a fixed endpoint. */
+    fun bound(selection: FlashcardSelection, revalidate: () -> Unit): AnkiProvider = this
+
     /** Rows of [path]; a null value means a null cursor. */
     fun query(
         path: String,
@@ -114,14 +120,25 @@ internal interface ProviderEndpoint {
  * non-empty rows), which becomes a null value ("outcome unknown"); a write for which no provider
  * could be found throws "Unknown URL"/"Unknown URI", which becomes [ProviderUnreachableException].
  */
-internal class EndpointAnkiProvider<C : AutoCloseable>(
-    acquire: () -> C?,
+internal class EndpointAnkiProvider<C : AutoCloseable> private constructor(
+    private val pin: ProviderPin<C>,
     private val endpointOf: (C) -> ProviderEndpoint,
     private val resolver: ProviderEndpoint,
-    log: TunnelLog,
-    clock: ElapsedClock,
+    private val revalidate: () -> Unit,
 ) : AnkiProvider {
-    private val pin = ProviderPin(acquire, log, clock)
+    constructor(
+        acquire: () -> C?,
+        endpointOf: (C) -> ProviderEndpoint,
+        resolver: ProviderEndpoint,
+        log: TunnelLog,
+        clock: ElapsedClock,
+    ) : this(ProviderPin(acquire, log, clock), endpointOf, resolver, {})
+
+    override fun bound(selection: FlashcardSelection, revalidate: () -> Unit): AnkiProvider = guarded(revalidate)
+
+    /** Share this authority's pin, checking the operation identity before each dispatch. */
+    fun guarded(revalidate: () -> Unit): EndpointAnkiProvider<C> =
+        EndpointAnkiProvider(pin, endpointOf, resolver, revalidate)
 
     override fun releaseClient(reason: String) = pin.release(reason)
 
@@ -133,9 +150,13 @@ internal class EndpointAnkiProvider<C : AutoCloseable>(
         selection: String?,
         selectionArgs: List<String>?,
         sortOrder: String?,
-    ): ProviderCall<List<ProviderRow>> = pin.withClient { client ->
-        val endpoint = client?.let(endpointOf) ?: resolver
-        endpoint.query(path, projection?.toTypedArray(), selection, selectionArgs?.toTypedArray(), sortOrder)?.let(::readRows)
+    ): ProviderCall<List<ProviderRow>> {
+        revalidate()
+        return pin.withClient { client ->
+            revalidate()
+            val endpoint = client?.let(endpointOf) ?: resolver
+            endpoint.query(path, projection?.toTypedArray(), selection, selectionArgs?.toTypedArray(), sortOrder)?.let(::readRows)
+        }
     }
 
     override fun insert(path: String, values: Map<String, Any?>): ProviderCall<String> = write { endpoint ->
@@ -162,16 +183,20 @@ internal class EndpointAnkiProvider<C : AutoCloseable>(
             .takeUnless { it == 0 && rows.isNotEmpty() && endpoint === resolver }
     }
 
-    private fun <T> write(block: (ProviderEndpoint) -> T?): ProviderCall<T> = pin.withClient(retryDead = false) { client ->
-        val endpoint = client?.let(endpointOf) ?: resolver
-        try {
-            block(endpoint)
-        } catch (e: IllegalArgumentException) {
-            val message = e.message.orEmpty()
-            if (endpoint === resolver && (message.startsWith("Unknown URL") || message.startsWith("Unknown URI"))) {
-                throw ProviderUnreachableException(message)
+    private fun <T> write(block: (ProviderEndpoint) -> T?): ProviderCall<T> {
+        revalidate()
+        return pin.withClient(retryDead = false) { client ->
+            revalidate()
+            val endpoint = client?.let(endpointOf) ?: resolver
+            try {
+                block(endpoint)
+            } catch (e: IllegalArgumentException) {
+                val message = e.message.orEmpty()
+                if (endpoint === resolver && (message.startsWith("Unknown URL") || message.startsWith("Unknown URI"))) {
+                    throw ProviderUnreachableException(message)
+                }
+                throw e
             }
-            throw e
         }
     }
 }
@@ -207,21 +232,43 @@ internal fun readRows(cursor: Cursor): List<ProviderRow> =
         rows
     }
 
-/** [authority] is the ready flashcard app's (D65), null while none is; calls then fail as a permission error. */
+/** Separate authority-specific pins: a held client and its resolver fallback cannot disagree on the app. */
 class ContentResolverAnkiProvider(
     resolver: ContentResolver,
-    authority: () -> String?,
     log: TunnelLog,
     clock: ElapsedClock,
-) : AnkiProvider by EndpointAnkiProvider<AuthorityClient>(
-    acquire = {
-        authority()?.let { name -> resolver.acquireUnstableContentProviderClient(name)?.let { AuthorityClient(name, it) } }
-    },
-    endpointOf = ::ClientEndpoint,
-    resolver = ResolverEndpoint(resolver, authority),
-    log = log,
-    clock = clock,
-)
+) : AnkiProvider {
+    private val endpoints = FlashcardApp.entries.associateWith { app ->
+        EndpointAnkiProvider(
+            acquire = {
+                resolver.acquireUnstableContentProviderClient(app.authority)?.let { AuthorityClient(app.authority, it) }
+            },
+            endpointOf = ::ClientEndpoint,
+            resolver = ResolverEndpoint(resolver, app.authority),
+            log = log,
+            clock = clock,
+        )
+    }
+
+    override fun bound(selection: FlashcardSelection, revalidate: () -> Unit): AnkiProvider =
+        endpoints.getValue(selection.app).guarded {
+            revalidate()
+            // Retire the other app's old client, including automatic fallback.
+            endpoints.forEach { (app, endpoint) ->
+                if (app != selection.app) {
+                    endpoint.releaseClient("flashcard app changed")
+                }
+            }
+        }
+
+    override fun releaseClient(reason: String) {
+        endpoints.values.forEach { it.releaseClient(reason) }
+    }
+
+    override fun query(
+        path: String, projection: List<String>?, selection: String?, selectionArgs: List<String>?, sortOrder: String?,
+    ): ProviderCall<List<ProviderRow>> = error("Bind the flashcard app before querying")
+}
 
 /** A provider client with the authority it was acquired for, so its calls never go to another app's authority. */
 private class AuthorityClient(val authority: String, val client: ContentProviderClient) : AutoCloseable {
@@ -252,21 +299,20 @@ private class ClientEndpoint(held: AuthorityClient) : ProviderEndpoint {
     }
 }
 
-private class ResolverEndpoint(private val resolver: ContentResolver, private val authority: () -> String?) : ProviderEndpoint {
-    private fun readyAuthority(): String = authority() ?: throw SecurityException("No flashcard app is ready")
+private class ResolverEndpoint(private val resolver: ContentResolver, private val authority: String) : ProviderEndpoint {
 
     override fun query(path: String, projection: Array<String>?, selection: String?, args: Array<String>?, sortOrder: String?) =
-        resolver.query(uriOf(readyAuthority(), path), projection, selection, args, sortOrder)
+        resolver.query(uriOf(authority, path), projection, selection, args, sortOrder)
 
-    override fun insert(path: String, values: Map<String, Any?>) = resolver.insert(uriOf(readyAuthority(), path), contentValues(values))?.toString()
+    override fun insert(path: String, values: Map<String, Any?>) = resolver.insert(uriOf(authority, path), contentValues(values))?.toString()
 
     override fun update(path: String, values: Map<String, Any?>, selection: String?, args: Array<String>?) =
-        resolver.update(uriOf(readyAuthority(), path), contentValues(values), selection, args)
+        resolver.update(uriOf(authority, path), contentValues(values), selection, args)
 
-    override fun delete(path: String, selection: String?, args: Array<String>?) = resolver.delete(uriOf(readyAuthority(), path), selection, args)
+    override fun delete(path: String, selection: String?, args: Array<String>?) = resolver.delete(uriOf(authority, path), selection, args)
 
     override fun bulkInsert(path: String, rows: List<Map<String, Any?>>) =
-        resolver.bulkInsert(uriOf(readyAuthority(), path), rows.map(::contentValues).toTypedArray())
+        resolver.bulkInsert(uriOf(authority, path), rows.map(::contentValues).toTypedArray())
 }
 
 private fun uriOf(authority: String, path: String): Uri = "content://$authority/$path".toUri()

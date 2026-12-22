@@ -318,7 +318,7 @@ class AnkiDroidRepositoryToolSetTest {
 
     @Test
     fun `a resolver write with no provider found changed nothing and reads as frozen or unavailable`() = runTest {
-        val unreachable: () -> ProviderCall<Int> = { throw ProviderUnreachableException("Unknown URI content://x") }
+        val unreachable: AnkiProvider.() -> ProviderCall<Int> = { throw ProviderUnreachableException("Unknown URI content://x") }
         assertEquals(AnkiResult.Frozen("Realme, Oppo and OnePlus"), repository(RecordingProvider { null }).write("x", call = unreachable))
         val stock = repository(RecordingProvider { null }, freezingOemName = null).write("x", call = unreachable)
         assertTrue(stock.toString(), (stock as AnkiResult.Unavailable).message.contains("nothing was changed"))

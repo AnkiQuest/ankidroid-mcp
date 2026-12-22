@@ -218,9 +218,12 @@ sealed interface AnkiResult<out T> {
             "phone before repeating it."
     }
 
-    /** A write that was not sent because the tool's budget was nearly used up; nothing changed (D57). */
     enum class NotSentReason { Budget, SelectionChanged }
 
+    /**
+     * A write that was not sent, so nothing changed: the tool's budget was nearly used up (D57), or the chosen
+     * flashcard app is no longer the one the tool started with.
+     */
     data class NotSent(val operation: String, val reason: NotSentReason = NotSentReason.Budget) : Failure {
         override val message = when (reason) {
             NotSentReason.Budget -> "Did not send $operation to AnkiDroid: this request had less than " +
